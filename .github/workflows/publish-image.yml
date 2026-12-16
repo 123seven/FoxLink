@@ -1,0 +1,174 @@
+name: Publish Fox Link image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (vMAJOR.MINOR.PATCH)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fox-link-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      IMAGE_TAG: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+      REGISTRY: crpi-2px6rtvkdjv8fx9b.cn-chengdu.personal.cr.aliyuncs.com
+      IMAGE: crpi-2px6rtvkdjv8fx9b.cn-chengdu.personal.cr.aliyuncs.com/feifeiduck/fox-link
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Validate release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_REPOSITORY,,}" == 123seven/foxlink ]] || { echo 'Unexpected release repository' >&2; exit 1; }
+          [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]] || { echo 'Run from the default branch' >&2; exit 1; }
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'Invalid release tag' >&2; exit 1; }
+          release=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName,databaseId)
+          jq -e --arg tag "$TAG" '.isDraft and (.isPrerelease | not) and .tagName == $tag' <<< "$release" >/dev/null
+          echo "RELEASE_ID=$(jq -er .databaseId <<< "$release")" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download and verify release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir image-context
+          cp Dockerfile entrypoint.sh image-context/
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir image-context \
+            --pattern fox-link-linux-amd64 --pattern fox-link-linux-arm64 \
+            --pattern fox-link-windows-amd64.exe --pattern fox-link-windows-arm64.exe \
+            --pattern fox-link-darwin-amd64 --pattern fox-link-darwin-arm64 \
+            --pattern FFmpeg-8.0.1-source-materials.tar.gz --pattern SHA256SUMS
+          cd image-context
+          python3 - <<'PY'
+          import re
+          lines = open('SHA256SUMS', encoding='ascii').read().splitlines()
+          expected = {
+              'fox-link-linux-amd64', 'fox-link-linux-arm64',
+              'fox-link-windows-amd64.exe', 'fox-link-windows-arm64.exe',
+              'fox-link-darwin-amd64', 'fox-link-darwin-arm64',
+              'FFmpeg-8.0.1-source-materials.tar.gz',
+          }
+          found = set()
+          for line in lines:
+              match = re.fullmatch(r'[0-9a-fA-F]{64} [ *]([A-Za-z0-9_.-]+)', line)
+              if not match or match.group(1) not in expected or match.group(1) in found:
+                  raise SystemExit('Invalid SHA256SUMS')
+              found.add(match.group(1))
+          if found != expected:
+              raise SystemExit('SHA256SUMS must contain exactly the six binaries and FFmpeg source materials')
+          PY
+          sha256sum --check --strict SHA256SUMS
+          python3 - <<'PY'
+          import hashlib, tarfile
+          expected = {'FFmpeg-8.0.1-source.tar.xz', 'FFmpeg-LGPL-2.1.txt',
+                      'build-ffprobe.sh', 'check-ffprobe-binary.py', 'README.txt'}
+          with tarfile.open('FFmpeg-8.0.1-source-materials.tar.gz', 'r:gz') as archive:
+              members = archive.getmembers()
+              if len(members) != len(expected) or {member.name for member in members} != expected:
+                  raise SystemExit('Invalid FFmpeg source materials archive')
+              if any(not member.isfile() or member.size == 0 for member in members):
+                  raise SystemExit('FFmpeg source materials must contain nonempty regular files')
+              source = archive.extractfile('FFmpeg-8.0.1-source.tar.xz')
+              digest = hashlib.file_digest(source, 'sha256').hexdigest()
+              if digest != '05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41':
+                  raise SystemExit('FFmpeg source archive checksum mismatch')
+          PY
+          readelf -h fox-link-linux-amd64 | grep -Eq 'Machine:.*Advanced Micro Devices X86-64'
+          readelf -h fox-link-linux-arm64 | grep -Eq 'Machine:.*AArch64'
+          python3 - <<'PY'
+          import struct
+          for arch, machine in [('amd64', 0x8664), ('arm64', 0xaa64)]:
+              with open(f'fox-link-windows-{arch}.exe', 'rb') as f:
+                  header = f.read(64)
+                  if header[:2] != b'MZ':
+                      raise SystemExit('Invalid Windows executable')
+                  f.seek(struct.unpack_from('<I', header, 60)[0])
+                  pe = f.read(6)
+                  if pe[:4] != b'PE\0\0' or struct.unpack_from('<H', pe, 4)[0] != machine:
+                      raise SystemExit('Windows executable architecture mismatch')
+          for arch, cpu in [('amd64', 0x01000007), ('arm64', 0x0100000c)]:
+              with open(f'fox-link-darwin-{arch}', 'rb') as f:
+                  header = f.read(8)
+              if header[:4] != b'\xcf\xfa\xed\xfe' or struct.unpack_from('<I', header, 4)[0] != cpu:
+                  raise SystemExit('macOS executable architecture mismatch')
+          PY
+          # Only the two Linux binaries are needed as Docker build context.
+          rm -f fox-link-windows-*.exe fox-link-darwin-* FFmpeg-8.0.1-source-materials.tar.gz SHA256SUMS
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.ALIYUN_REGISTRY_USERNAME }}
+          password: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+      - name: Build and push multi-architecture image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./image-context
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+
+      - name: Verify anonymous image pull
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Remove push credentials before inspecting, so a private repository cannot pass.
+          docker logout "$REGISTRY"
+          docker buildx imagetools inspect --raw "$IMAGE:$IMAGE_TAG" > /tmp/image-index.json || {
+            echo 'Image is not publicly pullable. Set the repository visibility to public and rerun this workflow.' >&2
+            exit 1
+          }
+          jq -e '[.manifests[]?.platform | select(.os == "linux") | .architecture] | (index("amd64") != null and index("arm64") != null)' /tmp/image-index.json >/dev/null
+
+      - name: Smoke-test both images and record their sizes
+        shell: bash
+        run: ./tests/smoke-image.sh "$IMAGE" "$IMAGE_TAG" "$GITHUB_STEP_SUMMARY" "$TAG"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.ALIYUN_REGISTRY_USERNAME }}
+          password: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+      - name: Publish version and latest tags
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 构建期间草稿可能已被发布或替换，且其他正式版也可能已上线。
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" | \
+            jq -e --arg tag "$TAG" '.draft and (.prerelease | not) and .tag_name == $tag' >/dev/null
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > /tmp/release-tags
+          python3 - <<'PY'
+          import os, re
+          version = tuple(map(int, os.environ['TAG'][1:].split('.')))
+          for line in open('/tmp/release-tags'):
+              tag = line.strip()
+              if re.fullmatch(r'v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', tag):
+                  if tuple(map(int, tag.removeprefix('v').split('.'))) >= version:
+                      raise SystemExit('Refusing to move latest to an older or already published version')
+          PY
+          docker buildx imagetools create --tag "$IMAGE:$TAG" --tag "$IMAGE:${TAG#v}" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+
+      - name: Publish GitHub release
+        shell: bash
+        run: gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest=true --silent
