@@ -46,11 +46,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir image-context
-          cp Dockerfile entrypoint.sh image-context/
+          cp Dockerfile image-context/
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir image-context \
             --pattern fox-link-linux-amd64 --pattern fox-link-linux-arm64 \
             --pattern fox-link-windows-amd64.exe --pattern fox-link-windows-arm64.exe \
             --pattern fox-link-darwin-amd64 --pattern fox-link-darwin-arm64 \
+            --pattern fox-link-image-linux-amd64 --pattern fox-link-image-linux-arm64 \
+            --pattern fox-link-image-ffprobe-linux-amd64 --pattern fox-link-image-ffprobe-linux-arm64 \
             --pattern FFmpeg-8.0.1-source-materials.tar.gz --pattern SHA256SUMS
           cd image-context
           python3 - <<'PY'
@@ -60,6 +62,8 @@ jobs:
               'fox-link-linux-amd64', 'fox-link-linux-arm64',
               'fox-link-windows-amd64.exe', 'fox-link-windows-arm64.exe',
               'fox-link-darwin-amd64', 'fox-link-darwin-arm64',
+              'fox-link-image-linux-amd64', 'fox-link-image-linux-arm64',
+              'fox-link-image-ffprobe-linux-amd64', 'fox-link-image-ffprobe-linux-arm64',
               'FFmpeg-8.0.1-source-materials.tar.gz',
           }
           found = set()
@@ -69,7 +73,7 @@ jobs:
                   raise SystemExit('Invalid SHA256SUMS')
               found.add(match.group(1))
           if found != expected:
-              raise SystemExit('SHA256SUMS must contain exactly the six binaries and FFmpeg source materials')
+              raise SystemExit('SHA256SUMS must contain exactly the ten binaries and FFmpeg source materials')
           PY
           sha256sum --check --strict SHA256SUMS
           python3 - <<'PY'
@@ -87,8 +91,10 @@ jobs:
               if digest != '05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41':
                   raise SystemExit('FFmpeg source archive checksum mismatch')
           PY
-          readelf -h fox-link-linux-amd64 | grep -Eq 'Machine:.*Advanced Micro Devices X86-64'
-          readelf -h fox-link-linux-arm64 | grep -Eq 'Machine:.*AArch64'
+          for file in fox-link-linux fox-link-image-linux fox-link-image-ffprobe-linux; do
+            readelf -h "$file-amd64" | grep -Eq 'Machine:.*Advanced Micro Devices X86-64'
+            readelf -h "$file-arm64" | grep -Eq 'Machine:.*AArch64'
+          done
           python3 - <<'PY'
           import struct
           for arch, machine in [('amd64', 0x8664), ('arm64', 0xaa64)]:
@@ -106,8 +112,8 @@ jobs:
               if header[:4] != b'\xcf\xfa\xed\xfe' or struct.unpack_from('<I', header, 4)[0] != cpu:
                   raise SystemExit('macOS executable architecture mismatch')
           PY
-          # Only the two Linux binaries are needed as Docker build context.
-          rm -f fox-link-windows-*.exe fox-link-darwin-* FFmpeg-8.0.1-source-materials.tar.gz SHA256SUMS
+          # Only the image programs and their ffprobe are needed as Docker build context.
+          rm -f fox-link-linux-* fox-link-windows-*.exe fox-link-darwin-* FFmpeg-8.0.1-source-materials.tar.gz SHA256SUMS
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

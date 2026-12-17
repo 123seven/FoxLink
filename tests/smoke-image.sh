@@ -51,26 +51,29 @@ for arch in amd64 arm64; do
   container="fox-link-smoke-$suffix"
   volume="fox-link-smoke-$suffix"
   docker volume create "$volume" >/dev/null
-  # The image's /data is owned by UID 1000. A fresh named volume receives that
-  # ownership from the image, letting the unprivileged container write state.
-  docker run --rm -i --platform "linux/$arch" --mount "type=volume,src=$volume,dst=/data" \
-    --entrypoint /bin/sh "$image" -c 'umask 077; cat > /data/state.json' <<'JSON'
-{"config":{"name":"smoke","auto_discover":false,"roots":[{"id":"smoke","name":"smoke","kind":"local","path":"/media/smoke","storage_mode":"local","probe":true}]},"files":{},"sequence":0,"pending":[]}
-JSON
-  # Do not override FOX_LINK_DATA, MEDIA_DIR, ADDR or PROBE_DIR: this
-  # verifies the image defaults as well as read-only-root deployment.
-  docker run -d --platform "linux/$arch" --name "$container" --read-only \
-    --cap-drop ALL --security-opt no-new-privileges:true \
-    --tmpfs /tmp:rw,exec,nosuid,nodev,size=128m \
+  # Do not override FOX_LINK_DATA, MEDIA_DIR or ADDR, and mount no tmpfs: this
+  # verifies the image defaults as well as read-only-root deployment. Host
+  # networking makes the management listener reachable as a local request.
+  docker create --platform "linux/$arch" --name "$container" --read-only \
+    --network host --cap-drop ALL --security-opt no-new-privileges:true \
     --mount "type=volume,src=$volume,dst=/data" \
     --mount "type=bind,src=$fixture_dir,dst=/media/smoke,readonly" "$image" >/dev/null
+  # The image has no shell. Copy the state in as UID 1000, the owner of /data.
+  mkdir "$workspace/state"
+  cat > "$workspace/state/state.json" <<'JSON'
+{"config":{"name":"smoke","auto_discover":false,"roots":[{"id":"smoke","name":"smoke","kind":"local","path":"/media/smoke","storage_mode":"local","probe":true}]},"files":{},"sequence":0,"pending":[]}
+JSON
+  tar --owner=1000 --group=1000 --numeric-owner --mode=0600 -C "$workspace/state" -cf - state.json | \
+    docker cp - "$container:/data"
+  rm -rf "$workspace/state"
+  docker start "$container" >/dev/null
 
   passed=false
   for ((attempt=0; attempt<120; attempt++)); do
     if docker exec "$container" /usr/local/bin/fox-link --probe >/dev/null 2>&1 && \
-       docker exec "$container" wget -qO- -T 3 http://127.0.0.1:8097/healthz 2>/dev/null | \
+       curl -fsS --max-time 3 http://127.0.0.1:8097/healthz 2>/dev/null | \
          python3 -c 'import json,sys; x=json.load(sys.stdin); sys.exit(0 if x.get("ok") is True and x.get("version") == sys.argv[1] else 1)' "$expected_version" 2>/dev/null && \
-       docker exec "$container" cat /data/state.json 2>/dev/null | \
+       docker cp "$container:/data/state.json" - 2>/dev/null | tar -xO 2>/dev/null | \
          python3 -c 'import json,sys; x=json.load(sys.stdin); fs=x.get("files",{}).values(); ok=any(f.get("path")=="sample.mp4" and any(s.get("type")=="video" and s.get("codec")=="mpeg4" and s.get("width")==16 and s.get("height")==16 for s in (f.get("media_info") or {}).get("streams",[])) for f in fs); sys.exit(0 if ok else 1)' 2>/dev/null; then
       passed=true
       break
@@ -85,10 +88,6 @@ JSON
     docker logs --tail 80 "$container" >&2 || true
     exit 1
   fi
-  # The cache exists only after the embedded ffprobe was extracted and ran.
-  docker exec "$container" /bin/sh -c 'find /tmp/fox-link-tools -type f -name "ffprobe-*" | grep -q .' || {
-    echo "Embedded ffprobe cache missing for linux/$arch" >&2; exit 1;
-  }
   unpacked_mib=$(awk -v size="$unpacked" 'BEGIN {printf "%.2f MiB", size/1048576}')
   compressed_mib=$(awk -v size="$compressed" 'BEGIN {printf "%.2f MiB", size/1048576}')
   printf 'SMOKE_IMAGE_SIZE arch=%s unpacked_bytes=%s compressed_layer_bytes=%s\n' "$arch" "$unpacked" "$compressed"
